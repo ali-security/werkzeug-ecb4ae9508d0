@@ -274,7 +274,8 @@ def safe_join(directory, *pathnames):
             or (
                 os.name == "nt"
                 and any(
-                    p.partition(".")[0].strip().upper() in _windows_device_files
+                    p.partition(":")[0].partition(".")[0].strip().upper()
+                    in _windows_device_files
                     for p in filename.split("/")
                 )
             )

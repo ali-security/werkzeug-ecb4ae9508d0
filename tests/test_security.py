@@ -99,12 +99,30 @@ def test_safe_join_os_sep():
 
 
 @pytest.mark.parametrize(
-    "name", ["CON", "CON.txt", "CON.txt.html", "CON  ", "CON . txt", "b/CON"]
+    "name",
+    [
+        "CON",
+        "CON.txt",
+        "CON.txt.html",
+        "CON  ",
+        "CON . txt",
+        "b/CON",
+        "NUL:",
+        "nul::$DATA",
+        "CON:stream",
+        "b/NUL:",
+    ],
 )
 def test_safe_join_windows_special(monkeypatch, name):
     """Windows special device name is not allowed on Windows."""
     monkeypatch.setattr("os.name", "nt")
     assert safe_join("a", name) is None
+
+
+def test_safe_join_windows_ads_stream(monkeypatch):
+    """A normal file name with an ADS stream is still allowed on Windows."""
+    monkeypatch.setattr("os.name", "nt")
+    assert safe_join("a", "b.txt:stream") == "a/b.txt:stream"
 
 
 def test_safe_join_not_windows_special(monkeypatch):
