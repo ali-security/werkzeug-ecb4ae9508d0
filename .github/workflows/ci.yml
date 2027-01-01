@@ -1,0 +1,145 @@
+name: CI
+
+# Werkzeug 1.0.1 has no GitHub Actions CI upstream; it tested on Azure
+# Pipelines (.azure-pipelines.yml). This workflow translates that matrix
+# (tox -e py on CPython 3.8/3.7/3.6/3.5/2.7 + PyPy3, Linux/Windows/macOS)
+# and adds the release build (setup.py sdist bdist_wheel).
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'pytest selector(s); empty runs the full suite'
+        required: false
+        default: ''
+
+env:
+  # Resolve every pip install as of the 1.0.1 release date. The user part is
+  # base64 of {"atomicwrites": "1.3.0"}: atomicwrites' releases were re-uploaded
+  # in 2022 so the time machine hides them, and pytest on Windows/2.7 needs it.
+  PIP_INDEX_URL: https://eyJhdG9taWN3cml0ZXMiOiAiMS4zLjAifQ==:2020-03-31T21:00:00.000Z@time-machines-pypi.sealsecurity.io/
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: 'Python 3.8 Linux',   os: ubuntu-24.04,   image: 'python:3.8-buster',        py: python}
+          - {name: 'Python 3.8 Windows', os: windows-latest, image: '',                         py: python, python-version: '3.8'}
+          - {name: 'Python 3.8 Mac',     os: macos-15-intel, image: '',                         py: python, python-version: '3.8'}
+          - {name: 'PyPy 3 Linux',       os: ubuntu-24.04,   image: 'pypy:3.6-7.3.1-buster',    py: pypy3}
+          - {name: 'Python 3.7 Linux',   os: ubuntu-24.04,   image: 'python:3.7-buster',        py: python}
+          - {name: 'Python 3.6 Linux',   os: ubuntu-24.04,   image: 'python:3.6-buster',        py: python}
+          - {name: 'Python 3.5 Linux',   os: ubuntu-24.04,   image: 'python:3.5-buster',        py: python}
+          - {name: 'Python 2.7 Linux',   os: ubuntu-24.04,   image: 'python:2.7-buster',        py: python}
+          - {name: 'Python 2.7 Windows', os: windows-latest, image: '',                         py: python, micromamba: true}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - if: matrix.image != ''
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Use Python ${{ matrix.python-version }}
+        if: matrix.python-version
+        uses: actions/setup-python@v5
+        # setup-python's install script runs "pip install --upgrade pip"; through
+        # the time machine that downgrades pip to 20.0.2, which lacks "pip cache".
+        env:
+          PIP_INDEX_URL: https://pypi.org/simple/
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: setup.py
+
+      # actions/setup-python has no Python 2.7 on any runner; conda-forge ships it prebuilt.
+      - name: Use Python 2.7 (conda-forge)
+        if: matrix.micromamba
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: py
+          create-args: -c conda-forge -c https://repo.anaconda.com/pkgs/main python=2.7 pip
+          # conda-forge's win-64 python 2.7 needs the vc=9 runtime, which only pkgs/main has
+          init-shell: bash
+          cache-environment: true
+
+      - name: Put the conda Python on PATH
+        if: matrix.micromamba
+        shell: bash -el {0}
+        run: |
+          python -c "import os, sys; d = os.path.dirname(sys.executable); print(d); print(os.path.join(d, 'Scripts'))" >> "$GITHUB_PATH"
+
+      - name: Show interpreter
+        run: ${{ matrix.py }} -VV && ${{ matrix.py }} -c "import ssl; print(ssl.OPENSSL_VERSION)"
+
+      - name: Install tox
+        run: ${{ matrix.py }} -m pip install -U tox
+
+      # With SYSTEM_VERSION_COMPAT=1 the /usr/bin/gcc shim's xcodebuild lookup
+      # fails, so resolve the real clang and SDK here (compat off) for the C
+      # extensions without wheels (greenlet, watchdog, psutil).
+      - name: Resolve macOS compiler
+        if: runner.os == 'macOS'
+        run: |
+          echo "CC=$(xcrun -f clang)" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+
+      # Same command as upstream's Azure job (tox -e py); -rs prints every
+      # skipped test with its reason in pytest's final summary. --timeout comes
+      # from pytest-timeout (already in tox deps): a hung dev-server test fails
+      # with a stack dump instead of stalling the job until its timeout.
+      - name: Run tox
+        env:
+          TOXENV: py
+          # macOS only: the 2020 pip inside the tox env (20.0.2) cannot map
+          # macOS 11+ onto the macosx_10_* wheel tags, so it would compile
+          # cryptography 2.8 from source against the runner's OpenSSL 3 (fails).
+          # SYSTEM_VERSION_COMPAT=1 makes macOS report 10.16, so the published
+          # cryptography 2.8 macosx_10_6_intel wheel is used, as on 2020's CI.
+          SYSTEM_VERSION_COMPAT: ${{ runner.os == 'macOS' && '1' || '' }}
+          # macOS only: without a *_proxy env var, requests asks the macOS system
+          # proxy config, whose exception check calls gethostbyname() on the
+          # url-quoted unix-socket "host" of test_unix_socket; that label is >63
+          # chars, so the idna codec raises UnicodeError and the request never
+          # reaches the server. no_proxy=* skips that lookup (localhost only).
+          no_proxy: ${{ runner.os == 'macOS' && '*' || '' }}
+          # Importing real_app in test_reloader_reports_correct_file writes
+          # __pycache__/real_app.*.pyc into the watched dir; that write raced the
+          # test's own real_app.pyc change and reloaded the server first, so the
+          # expected "Detected change in real_app.pyc" line never came (flaked on
+          # PyPy and Windows). No bytecode writes = no spurious reload.
+          PYTHONDONTWRITEBYTECODE: '1'
+          TOX_TESTENV_PASSENV: SYSTEM_VERSION_COMPAT CC SDKROOT no_proxy PYTHONDONTWRITEBYTECODE
+        run: ${{ matrix.py }} -m tox -s false -- -rs --timeout=90 ${{ inputs.test-filter }}
+
+  build:
+    name: Build sdist and wheel
+    runs-on: ubuntu-24.04
+    container: python:3.8-buster
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # The public wheel's Generator is bdist_wheel (0.34.2).
+      - name: Install build tools
+        run: python -m pip install -U setuptools wheel==0.34.2
+
+      - name: Build sdist and wheel
+        run: python setup.py sdist bdist_wheel
+
+      - run: ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
